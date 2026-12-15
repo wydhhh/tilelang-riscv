@@ -374,16 +374,18 @@ def _emit_llc_artifact(
         ll_path = temp_dir_path / "kernel.ll"
         out_path = temp_dir_path / f"kernel.{'s' if filetype == 'asm' else 'o'}"
         ll_path.write_text(llvm_ir)
-        _run_checked(
-            [
-                str(resolve_tool("llc")),
-                f"-mtriple={triple}",
-                f"-filetype={filetype}",
-                str(ll_path),
-                "-o",
-                str(out_path),
-            ]
-        )
+        llc_cmd = [
+            str(resolve_tool("llc")),
+            f"-mtriple={triple}",
+            f"-filetype={filetype}",
+        ]
+        # Without explicit target features llc defaults to a baseline RV64
+        # without F/D and lowers float arithmetic to soft-float libcalls.
+        llc_mattr = os.environ.get("TILELANG_RISCV_LLC_MATTR")
+        if llc_mattr:
+            llc_cmd.append(f"-mattr={llc_mattr}")
+        llc_cmd.extend([str(ll_path), "-o", str(out_path)])
+        _run_checked(llc_cmd)
         if filetype == "asm":
             text = out_path.read_text()
             if path is not None:

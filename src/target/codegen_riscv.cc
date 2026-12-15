@@ -8649,6 +8649,21 @@ private:
     return true;
   }
 
+  bool RegionProvablyInBounds(const tir::BufferRegion &region) {
+    const tir::Buffer &buffer = region->buffer;
+    if (region->region.size() != buffer->shape.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < region->region.size(); ++i) {
+      const Range &range = region->region[i];
+      if (!analyzer_.CanProve(range->min >= 0) ||
+          !analyzer_.CanProve(range->min + range->extent <= buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool IsStaticOneBufferDim(const tir::Buffer &buffer, size_t dim) {
     return dim < buffer->shape.size() && IsStaticOne(buffer->shape[dim]);
   }
@@ -8862,7 +8877,16 @@ private:
   void CopyBufferElement(const tir::Buffer &src_buffer, mlir::Value src_memref,
                          llvm::ArrayRef<mlir::Value> src_indices,
                          const tir::Buffer &dst_buffer, mlir::Value dst_memref,
-                         llvm::ArrayRef<mlir::Value> dst_indices) {
+                         llvm::ArrayRef<mlir::Value> dst_indices,
+                         bool check_bounds = true) {
+    if (!check_bounds) {
+      mlir::Value value =
+          builder_.create<mlir::memref::LoadOp>(loc_, src_memref, src_indices);
+      value = CastValue(value, src_buffer->dtype, dst_buffer->dtype);
+      builder_.create<mlir::memref::StoreOp>(loc_, value, dst_memref,
+                                             dst_indices);
+      return;
+    }
     // Tile copies zero-pad input tails and discard output tails. A dynamic
     // subview is not evidence that an entire tile lies within its parent.
     mlir::Value dst_valid = BufferIndicesInBounds(dst_buffer, dst_indices);
@@ -8903,6 +8927,11 @@ private:
         return;
       }
 
+      // If both regions are provably inside their static buffer bounds, every
+      // element of the copy is valid and per-element tail guards are dead.
+      const bool statically_in_bounds =
+          RegionProvablyInBounds(src_region) &&
+          RegionProvablyInBounds(dst_region);
       EmitLoopNest(dst_region->region, [&](llvm::ArrayRef<mlir::Value> coords) {
         llvm::SmallVector<mlir::Value, 4> src_indices;
         src_indices.reserve(coords.size());
@@ -8923,7 +8952,7 @@ private:
         llvm::SmallVector<mlir::Value, 4> dst_indices =
             LowerRegionIndices(dst_region, coords);
         CopyBufferElement(src_buffer, src_memref, src_indices, dst_buffer,
-                          dst_memref, dst_indices);
+                          dst_memref, dst_indices, !statically_in_bounds);
       });
       return;
     }
@@ -10512,11 +10541,21 @@ private:
     }
   }
 
+  void BindLoopVarRange(const tir::Var &var, const PrimExpr &min,
+                        const PrimExpr &extent) {
+    if (!var.defined() || !min.defined() || !extent.defined()) {
+      return;
+    }
+    analyzer_.Bind(var, Range::FromMinExtent(min, extent),
+                   /*allow_override=*/true);
+  }
+
   template <typename BodyEmitter>
   void EmitLoopBodyWithBindings(const tir::ForNode *op,
                                 mlir::Value induction_var,
                                 BodyEmitter &&body_emitter,
                                 bool restore_replay_exprs = true) {
+    BindLoopVarRange(op->loop_var, op->min, op->extent);
     SavedBinding saved_loop_var =
         SaveAndSet(scalar_values_, op->loop_var.get(), induction_var);
     std::vector<std::pair<const Object *, SavedBinding>> saved_bindings;
@@ -10617,6 +10656,8 @@ private:
       track_serialized_warp_replay_exprs_ =
           StmtContainsCooperativeThreadIntrinsic(*body_for_break);
     }
+    BindLoopVarRange(iter_var->var,
+                     tir::make_const(iter_var->var.dtype(), 0), extent);
     SavedBinding saved = SaveAndSet(scalar_values_, iter_var->var.get(),
                                     for_op.getInductionVar());
     PrimExprMap saved_replay_exprs = serialized_warp_replay_buffer_exprs_;
